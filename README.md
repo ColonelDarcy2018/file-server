@@ -67,6 +67,8 @@ port (8000 by default) in Windows Firewall.
   or minimizing the window also keeps the server running in the background.
   Double-click the tray icon to restore the window. The tray menu can also
   start/stop the server and exit.
+- Only one instance can run at a time. Launching the app again brings the
+  existing window to the front instead of opening a second one.
 
 ## CLI options
 

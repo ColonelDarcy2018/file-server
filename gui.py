@@ -1,9 +1,11 @@
+import ctypes
 import json
 import os
 import pathlib
 import queue
 import socket
 import sys
+import time
 import webbrowser
 
 import tkinter as tk
@@ -12,8 +14,84 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 import server as file_server
 
 APP_NAME = "File Server"
+WINDOW_TITLE = "File Server 控制台"
+SINGLE_INSTANCE_MUTEX = "Local\\FileServerGui-5D0C9E2A"
 CONFIG_DIR = pathlib.Path(os.environ.get("APPDATA") or pathlib.Path.home()) / "DFileServer"
 CONFIG_PATH = CONFIG_DIR / "config.json"
+
+_instance_mutex = None
+
+
+def _activate_existing_window():
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.FindWindowW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+    user32.FindWindowW.restype = ctypes.c_void_p
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.GetWindowThreadProcessId.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+    user32.IsIconic.argtypes = (ctypes.c_void_p,)
+    user32.ShowWindow.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    user32.BringWindowToTop.argtypes = (ctypes.c_void_p,)
+    user32.SetForegroundWindow.argtypes = (ctypes.c_void_p,)
+    user32.AttachThreadInput.argtypes = (ctypes.c_ulong, ctypes.c_ulong, ctypes.c_bool)
+    user32.SetWindowPos.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    )
+    kernel32.GetCurrentThreadId.restype = ctypes.c_ulong
+
+    hwnd = None
+    for _ in range(10):
+        hwnd = user32.FindWindowW(None, WINDOW_TITLE)
+        if hwnd:
+            break
+        time.sleep(0.1)
+    if not hwnd:
+        return
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    else:
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW, maps a window hidden with withdraw()
+
+    flags = 0x0001 | 0x0002 | 0x0040  # NOSIZE | NOMOVE | SHOWWINDOW
+    user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, flags)  # HWND_TOPMOST
+    user32.SetWindowPos(hwnd, ctypes.c_void_p(-2), 0, 0, 0, 0, flags & ~0x0040)  # HWND_NOTOPMOST
+
+    current_tid = kernel32.GetCurrentThreadId()
+    foreground = user32.GetForegroundWindow()
+    foreground_tid = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+    attached = False
+    if foreground_tid and foreground_tid != current_tid:
+        attached = bool(user32.AttachThreadInput(current_tid, foreground_tid, True))
+    for _ in range(10):
+        if user32.GetForegroundWindow() == hwnd:
+            break
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.1)
+    if attached:
+        user32.AttachThreadInput(current_tid, foreground_tid, False)
+
+
+def ensure_single_instance():
+    global _instance_mutex
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
+    if not handle:
+        return True
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        _activate_existing_window()
+        return False
+    _instance_mutex = handle
+    return True
 
 
 def ensure_std_streams():
@@ -462,14 +540,15 @@ class ControlPanel:
 def main():
     if os.name == "nt":
         try:
-            import ctypes
-
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
 
+        if not ensure_single_instance():
+            return
+
     window = tk.Tk()
-    window.title("File Server 控制台")
+    window.title(WINDOW_TITLE)
     window.resizable(False, False)
     try:
         tkfont.nametofont("TkDefaultFont").configure(family="Microsoft YaHei UI", size=10)
