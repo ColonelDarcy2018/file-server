@@ -16,6 +16,8 @@ runtime, and minimize to the system tray.
 - Browse folders, preview files, and download them from a browser
 - Inline previews for images, audio, video, PDF, and small text files
 - HTTP Range support for seeking and streaming large media files
+- `HEAD /raw` and `HEAD /download` for cheap existence and metadata probes
+- Read-only JSON API: `/api/stat` and `/api/list` for tooling and CI
 - Read-only: no upload, delete, or rename endpoints
 - Desktop control panel with start/stop, host/port, and live root switching
 - System tray: close or minimize the window and keep serving in the background
@@ -83,6 +85,44 @@ usage: server.py [-h] [--root ROOT] [--host HOST] [--port PORT]
 | `--host` | `0.0.0.0` | Bind address; use `127.0.0.1` for local-only access |
 | `--port` | `8000` | TCP port |
 | `--max-preview-bytes` | `1000000` | Max size for inline text previews |
+
+## JSON API
+
+All endpoints are read-only. `path` values are relative to the share root.
+
+### `GET /api/stat?path=<rel>[&hash=1]`
+
+Returns metadata for one path. A missing path returns `exists: false` with HTTP
+200 instead of an error, so clients can poll without special-casing 404s.
+
+```json
+{"path": "assets/hero.glb", "exists": true, "is_dir": false, "size": 5242880,
+ "mtime": 1765251234.567, "sha256": "…"}
+```
+
+`mtime` is a Unix timestamp in seconds. `sha256` is included only when `hash=1`
+is passed and the target is a file, so large `.glb` files can be verified
+without downloading them.
+
+### `GET /api/list?path=<rel>`
+
+Returns a directory's entries, directories first:
+
+```json
+{"path": "assets", "entries": [
+  {"name": "characters", "path": "assets/characters", "is_dir": true, "size": null, "mtime": 1765251234.567},
+  {"name": "hero.glb", "path": "assets/hero.glb", "is_dir": false, "size": 5242880, "mtime": 1765251234.567}
+]}
+```
+
+### HEAD
+
+`HEAD /raw?path=<rel>` and `HEAD /download?path=<rel>` return the same headers
+as `GET` (`Content-Length`, `Last-Modified`, `Accept-Ranges`, and so on) with no
+body.
+
+`.glb` files are served as `model/gltf-binary` and `.gltf` as
+`model/gltf+json`.
 
 ## Build Windows executables
 

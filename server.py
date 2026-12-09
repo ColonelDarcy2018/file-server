@@ -1,12 +1,15 @@
 import argparse
 import datetime as dt
+import hashlib
 import html
+import json
 import mimetypes
 import pathlib
 import socketserver
 import sys
 import threading
 import urllib.parse
+from email.utils import formatdate
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 
@@ -22,6 +25,8 @@ EXTRA_MIME_TYPES = {
     ".wmv": "video/x-ms-wmv",
     ".webm": "video/webm",
     ".flv": "video/x-flv",
+    ".glb": "model/gltf-binary",
+    ".gltf": "model/gltf+json",
 }
 
 
@@ -147,7 +152,7 @@ def register_mime_types():
         return
     mimetypes.init()
     for ext, mime in EXTRA_MIME_TYPES.items():
-        mimetypes.add_type(mime, ext, strict=False)
+        mimetypes.add_type(mime, ext)
     _MIME_READY = True
 
 
@@ -173,7 +178,25 @@ def make_handler(state, max_preview_bytes):
             if parsed.path == "/raw":
                 self.handle_raw(parsed)
                 return
+            if parsed.path == "/api/stat":
+                self.handle_api_stat(parsed)
+                return
+            if parsed.path == "/api/list":
+                self.handle_api_list(parsed)
+                return
             self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+
+        def do_HEAD(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/download":
+                self.handle_download(parsed, head_only=True)
+                return
+            if parsed.path == "/raw":
+                self.handle_raw(parsed, head_only=True)
+                return
+            self.send_response(HTTPStatus.NOT_IMPLEMENTED)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def handle_browse(self, parsed):
             rel = self.get_rel_path(parsed)
@@ -277,21 +300,96 @@ def make_handler(state, max_preview_bytes):
 """
             self.write_html("Preview", body)
 
-        def handle_download(self, parsed):
+        def handle_download(self, parsed, head_only=False):
             rel = self.get_rel_path(parsed)
             target = self.safe_path(rel)
             if not target or not target.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND, "File not found")
                 return
-            self.send_file(target, as_attachment=True)
+            self.send_file(target, as_attachment=True, head_only=head_only)
 
-        def handle_raw(self, parsed):
+        def handle_raw(self, parsed, head_only=False):
             rel = self.get_rel_path(parsed)
             target = self.safe_path(rel)
             if not target or not target.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND, "File not found")
                 return
-            self.send_file(target, as_attachment=False)
+            self.send_file(target, as_attachment=False, head_only=head_only)
+
+        def handle_api_stat(self, parsed):
+            params = urllib.parse.parse_qs(parsed.query)
+            rel = self.get_rel_path(parsed)
+            target = self.safe_path(rel)
+            if target is None:
+                self.send_json({"error": "Invalid path"}, HTTPStatus.BAD_REQUEST)
+                return
+            want_hash = params.get("hash", ["0"])[0].lower() in {"1", "true", "yes"}
+            try:
+                stat = target.stat()
+            except OSError:
+                self.send_json(
+                    {"path": rel, "exists": False, "is_dir": False, "size": None, "mtime": None}
+                )
+                return
+            is_dir = target.is_dir()
+            payload = {
+                "path": rel,
+                "exists": True,
+                "is_dir": is_dir,
+                "size": None if is_dir else stat.st_size,
+                "mtime": stat.st_mtime,
+            }
+            if want_hash and not is_dir:
+                try:
+                    payload["sha256"] = self.sha256_file(target)
+                except OSError:
+                    self.send_json({"error": "Unable to read file"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+            self.send_json(payload)
+
+        def handle_api_list(self, parsed):
+            rel = self.get_rel_path(parsed)
+            target = self.safe_path(rel)
+            if target is None:
+                self.send_json({"error": "Invalid path"}, HTTPStatus.BAD_REQUEST)
+                return
+            if not target.exists():
+                self.send_json({"error": "Path not found"}, HTTPStatus.NOT_FOUND)
+                return
+            if not target.is_dir():
+                self.send_json({"error": "Not a directory"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            entries = []
+            try:
+                for entry in target.iterdir():
+                    try:
+                        stat = entry.stat()
+                        is_dir = entry.is_dir()
+                    except OSError:
+                        continue
+                    entries.append(
+                        {
+                            "name": entry.name,
+                            "path": self.rel_from_root(entry),
+                            "is_dir": is_dir,
+                            "size": None if is_dir else stat.st_size,
+                            "mtime": stat.st_mtime,
+                        }
+                    )
+            except OSError:
+                self.send_json({"error": "Access denied"}, HTTPStatus.FORBIDDEN)
+                return
+
+            entries.sort(key=lambda item: (not item["is_dir"], item["name"].lower()))
+            self.send_json({"path": rel, "entries": entries})
+
+        def sha256_file(self, path, chunk_size=1024 * 1024):
+            digest = hashlib.sha256()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(chunk_size), b""):
+                    digest.update(chunk)
+            return digest.hexdigest()
 
         def build_preview_html(self, target, rel, mime_type, suffix, max_bytes):
             rel_quoted = urllib.parse.quote(rel)
@@ -357,10 +455,12 @@ def make_handler(state, max_preview_bytes):
                 return None
             return candidate
 
-        def send_file(self, path, as_attachment):
+        def send_file(self, path, as_attachment, head_only=False):
             mime_type, _ = mimetypes.guess_type(str(path))
             content_type = mime_type or "application/octet-stream"
-            size = path.stat().st_size
+            stat = path.stat()
+            size = stat.st_size
+            last_modified = formatdate(stat.st_mtime, usegmt=True)
             disposition = "attachment" if as_attachment else "inline"
             filename = path.name.replace('"', "")
             ascii_filename = self.ascii_filename(filename, path.suffix)
@@ -380,11 +480,14 @@ def make_handler(state, max_preview_bytes):
                 self.send_header("Content-Length", str(length))
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Last-Modified", last_modified)
                 self.send_header(
                     "Content-Disposition",
                     f"{disposition}; filename=\"{ascii_filename}\"; filename*=UTF-8''{quoted}",
                 )
                 self.end_headers()
+                if head_only:
+                    return
                 with path.open("rb") as fh:
                     fh.seek(start)
                     self.copy_bytes(fh, length)
@@ -394,13 +497,24 @@ def make_handler(state, max_preview_bytes):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(size))
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Last-Modified", last_modified)
             self.send_header(
                 "Content-Disposition",
                 f"{disposition}; filename=\"{ascii_filename}\"; filename*=UTF-8''{quoted}",
             )
             self.end_headers()
+            if head_only:
+                return
             with path.open("rb") as fh:
                 self.copy_bytes(fh, size)
+
+        def send_json(self, payload, status=HTTPStatus.OK):
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         def write_html(self, title, body):
             html_doc = f"""<!doctype html>

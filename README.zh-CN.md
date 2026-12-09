@@ -15,6 +15,8 @@
 - 浏览器内浏览目录、预览文件、下载文件
 - 图片、音频、视频、PDF 和小型文本文件的行内预览
 - 支持 HTTP Range，视频拖动进度和大文件流式传输可用
+- `HEAD /raw` 与 `HEAD /download`，用于低成本探活和读取文件元数据
+- 只读 JSON API：`/api/stat` 与 `/api/list`，便于工具和 CI 集成
 - 只读：没有上传、删除、重命名接口
 - 图形控制面板：启停服务、修改主机/端口、运行时切换根目录
 - 系统托盘：关闭或最小化窗口后继续在后台提供服务
@@ -76,6 +78,41 @@ usage: server.py [-h] [--root ROOT] [--host HOST] [--port PORT]
 | `--host` | `0.0.0.0` | 监听地址；`127.0.0.1` 仅本机可访问 |
 | `--port` | `8000` | 监听端口 |
 | `--max-preview-bytes` | `1000000` | 文本预览的最大字节数 |
+
+## JSON API
+
+所有接口均为只读。`path` 为相对共享根目录的路径。
+
+### `GET /api/stat?path=<rel>[&hash=1]`
+
+返回单个路径的元数据。路径不存在时返回 HTTP 200 和 `exists: false`，而不是
+报错，方便客户端轮询。
+
+```json
+{"path": "assets/hero.glb", "exists": true, "is_dir": false, "size": 5242880,
+ "mtime": 1765251234.567, "sha256": "…"}
+```
+
+`mtime` 是 Unix 时间戳（秒）。只有传入 `hash=1` 且目标是文件时才会计算并返回
+`sha256`，这样大体积 `.glb` 无需下载即可校验。
+
+### `GET /api/list?path=<rel>`
+
+返回目录条目，目录排在前面：
+
+```json
+{"path": "assets", "entries": [
+  {"name": "characters", "path": "assets/characters", "is_dir": true, "size": null, "mtime": 1765251234.567},
+  {"name": "hero.glb", "path": "assets/hero.glb", "is_dir": false, "size": 5242880, "mtime": 1765251234.567}
+]}
+```
+
+### HEAD
+
+`HEAD /raw?path=<rel>` 与 `HEAD /download?path=<rel>` 返回与 `GET` 相同的响应头
+（`Content-Length`、`Last-Modified`、`Accept-Ranges` 等），但不返回响应体。
+
+`.glb` 文件以 `model/gltf-binary` 返回，`.gltf` 以 `model/gltf+json` 返回。
 
 ## 构建 Windows 可执行文件
 
